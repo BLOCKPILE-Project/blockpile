@@ -1,5 +1,6 @@
 """Planner agent: turns a D3FEND technique into a defense plan."""
 import sys
+from pathlib import Path
 
 from dotenv import load_dotenv
 from langchain.agents import create_agent
@@ -9,6 +10,9 @@ from integrations.d3fend.d3fend_client import get_technique
 
 # Load the API key from .env
 load_dotenv()
+
+# Plans are saved in <project>/output/<technique ID>/plan.json
+OUTPUT_DIR = Path(__file__).resolve().parents[2] / "output"
 
 # The machine under attack, where the defense will run
 DEFAULT_ENVIRONMENT = (
@@ -96,7 +100,16 @@ def run_planner(
     return plan
 
 
-# 4. Runs only when you execute this module directly
+# 4. Save the plan, so the implementer uses this exact one
+def save_plan(plan: DefensePlan) -> Path:
+    folder = OUTPUT_DIR / plan.technique_id
+    folder.mkdir(parents=True, exist_ok=True)
+    plan_file = folder / "plan.json"
+    plan_file.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+    return plan_file
+
+
+# 5. Runs only when you execute this module directly
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         chosen_id = sys.argv[1]
@@ -121,3 +134,4 @@ if __name__ == "__main__":
             "feasible", "feasibility_reason",
         }
     print(plan.model_dump_json(indent=2, include=fields))
+    print(f"Saved to: {save_plan(plan)}")

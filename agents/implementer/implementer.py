@@ -7,12 +7,11 @@ from langchain.agents import create_agent
 
 from agents.implementer.models import DefenseScripts
 from agents.planner.models import DefensePlan
-from agents.planner.planner import DEFAULT_ENVIRONMENT, run_planner
 
 # Load the API key from .env
 load_dotenv()
 
-# Scripts are saved in <project>/output/<technique ID>/
+# Plans and scripts are in <project>/output/<technique ID>/
 OUTPUT_DIR = Path(__file__).resolve().parents[2] / "output"
 
 # 1. The agent's instructions
@@ -76,6 +75,16 @@ Safety and correctness:
   skipped. If something it needs is missing, exit 2.
 - success_check must support every kind of target that the
   defense accepts, for example both files and directories.
+- A failed command is not proof of success. For example,
+  kill -0 also fails when permissions are missing. Decide
+  from direct evidence, such as the state in /proc. If
+  success_check cannot tell, exit 2, never 0.
+- If the target does not exist when the defense starts,
+  exit 2 with a clear message. Do not report success.
+  This does not apply to a target the defense creates.
+- test_cleanup may remove only what test_setup created.
+  Before it kills or deletes, verify that the target
+  really is the test target, and refuse anything else.
 """
 
 # 2. The agent
@@ -99,28 +108,28 @@ def run_implementer(plan: DefensePlan) -> DefenseScripts:
     return result["structured_response"]
 
 
-# 4. Reuse a saved plan, only if it fits the same target machine
-def load_saved_plan(technique_id: str, environment: str) -> DefensePlan | None:
+# 4. Load the plan that the planner saved
+def load_plan(technique_id: str) -> DefensePlan:
     plan_file = OUTPUT_DIR / technique_id / "plan.json"
     if not plan_file.exists():
-        return None
+        raise ValueError(
+            f"No plan for {technique_id}. Run the planner first."
+        )
     try:
-        plan = DefensePlan.model_validate_json(
+        return DefensePlan.model_validate_json(
             plan_file.read_text(encoding="utf-8")
         )
-    except ValueError:
-        # Saved by an older version of the planner
-        return None
-    return plan if plan.environment == environment else None
+    except ValueError as error:
+        raise ValueError(
+            f"The plan for {technique_id} is not valid. "
+            "Run the planner again."
+        ) from error
 
 
-# 5. Save the plan and the scripts. Nothing is executed here
+# 5. Save the scripts next to the plan. Nothing is executed here
 def save_scripts(plan: DefensePlan, scripts: DefenseScripts) -> Path:
     folder = OUTPUT_DIR / plan.technique_id
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "plan.json").write_text(
-        plan.model_dump_json(indent=2), encoding="utf-8"
-    )
     for name, code in scripts.model_dump().items():
         path = folder / f"{name}.sh"
         if code.strip():
@@ -141,19 +150,9 @@ if __name__ == "__main__":
     else:
         chosen_id = input("D3FEND technique ID (for example D3-PT): ")
     chosen_id = chosen_id.strip().upper()
-    # Optional second argument: the machine under attack
-    if len(sys.argv) > 2:
-        environment = sys.argv[2]
-    else:
-        environment = DEFAULT_ENVIRONMENT
 
     try:
-        plan = load_saved_plan(chosen_id, environment)
-        if plan:
-            print("Using saved plan")
-        else:
-            print("Planning...")
-            plan = run_planner(chosen_id, environment)
+        plan = load_plan(chosen_id)
         print("Writing scripts...")
         scripts = run_implementer(plan)
     except ValueError as error:
