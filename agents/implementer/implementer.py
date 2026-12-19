@@ -86,6 +86,15 @@ Safety and correctness:
 - test_cleanup may remove only what test_setup created.
   Before it kills or deletes, verify that the target
   really is the test target, and refuse anything else.
+- test_cleanup may remove only what test_setup created.
+  Before it kills or deletes, verify that the target
+  really is the test target, and refuse anything else.
+- test_setup must refuse to start if something already
+  exists at the test target. Never delete it.
+- If the defense records what it created, only root may
+  read the record. Save a checksum in it, and compare it
+  before reporting success or removing anything. If the
+  record cannot be saved, undo the change and exit 1.
 """
 
 # 2. The agent
@@ -98,14 +107,26 @@ agent = create_agent(
 
 
 # 3. A function other agents can call
-def run_implementer(plan: DefensePlan) -> DefenseScripts:
+def run_implementer(
+    plan: DefensePlan,
+    previous: DefenseScripts | None = None,
+    feedback: str = "",
+) -> DefenseScripts:
     if not plan.feasible:
         raise ValueError(f"Not feasible: {plan.feasibility_reason}")
+    content = plan.model_dump_json(indent=2)
+    if previous and feedback:
+        # A second try: send the last scripts and what was wrong
+        content += (
+            "\n\nYour previous scripts:\n"
+            f"{previous.model_dump_json(indent=2)}\n\n"
+            f"A review found these problems:\n{feedback}\n\n"
+            "Fix all of them. Keep everything that already works, "
+            "and return all the scripts."
+        )
     return run_logged(
-        agent, "implementer", plan.technique_id, SYSTEM_PROMPT,
-        plan.model_dump_json(indent=2),
+        agent, "implementer", plan.technique_id, SYSTEM_PROMPT, content
     )
-
 
 # 4. Load the plan that the planner saved
 def load_plan(technique_id: str) -> DefensePlan:
