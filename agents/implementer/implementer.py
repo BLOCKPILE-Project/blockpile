@@ -7,6 +7,7 @@ from langchain.agents import create_agent
 
 from agents.implementer.models import DefenseScripts
 from agents.planner.models import DefensePlan
+from common.run_log import run_logged
 
 # Load the API key from .env
 load_dotenv()
@@ -100,12 +101,10 @@ agent = create_agent(
 def run_implementer(plan: DefensePlan) -> DefenseScripts:
     if not plan.feasible:
         raise ValueError(f"Not feasible: {plan.feasibility_reason}")
-    result = agent.invoke(
-        {"messages": [
-            {"role": "user", "content": plan.model_dump_json(indent=2)}
-        ]}
+    return run_logged(
+        agent, "implementer", plan.technique_id, SYSTEM_PROMPT,
+        plan.model_dump_json(indent=2),
     )
-    return result["structured_response"]
 
 
 # 4. Load the plan that the planner saved
