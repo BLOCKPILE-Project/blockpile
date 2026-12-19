@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Generated agent outputs
+output/
+
+# Python cache
+__pycache__/
+
+
+# Run logs
+experiments/runs/*
+!experiments/runs/.gitkeep

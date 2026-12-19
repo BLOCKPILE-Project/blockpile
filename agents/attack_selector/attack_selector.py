@@ -34,6 +34,10 @@ MAX_COMMAND = 200
 REQUEST_TIMEOUT = 300
 MAX_RETRIES = 2
 
+# Only abilities for these platforms are sent to the agent.
+# Linux only for now. Add "windows" or "darwin" here later
+SUPPORTED_PLATFORMS = ["linux"]
+
 # Only the plan fields that matter for choosing an attack
 PLAN_FIELDS = {
     "technique_id", "technique", "tactic", "environment",
@@ -138,7 +142,13 @@ def _describe(
 
 
 # 3. A function other agents can call
-def run_attack_selector(plan: DefensePlan) -> AttackSelection:
+def run_attack_selector(
+    plan: DefensePlan,
+    feedback: str = "",
+    excluded: tuple[str, ...] = (),
+) -> AttackSelection:
+    """feedback and excluded come from the compatibility check:
+    why earlier abilities failed, and their IDs, never offered again."""
     if not plan.feasible:
         raise ValueError(f"Not feasible: {plan.feasibility_reason}")
 
@@ -149,7 +159,16 @@ def run_attack_selector(plan: DefensePlan) -> AttackSelection:
             f"D3FEND maps no ATT&CK technique to {plan.technique_id}"
         )
     platform = platform_of(plan.environment)
-    abilities = {t.id: get_abilities(t.id, platform) for t in techniques}
+    if platform not in SUPPORTED_PLATFORMS:
+        raise ValueError(
+            f"The target machine is {platform}. Supported platforms: "
+            f"{', '.join(SUPPORTED_PLATFORMS)}"
+        )
+    abilities = {
+        t.id: [a for a in get_abilities(t.id, platform)
+               if a.id not in excluded]
+        for t in techniques
+    }
     with_abilities = [t for t in techniques if abilities[t.id]]
     print(
         f"{len(techniques)} ATT&CK techniques mapped, "
@@ -161,6 +180,13 @@ def run_attack_selector(plan: DefensePlan) -> AttackSelection:
             f"{len(techniques)} ATT&CK techniques mapped to "
             f"{plan.technique_id}"
         )
+    if feedback:
+        feedback_text = (
+            "\n\nEarlier choices failed the compatibility check. "
+            f"Do not choose a similar ability:\n{feedback}"
+        )
+    else:
+        feedback_text = ""
 
     task = (
         f"Defense plan:\n"
@@ -169,6 +195,7 @@ def run_attack_selector(plan: DefensePlan) -> AttackSelection:
         f"Attacks with Stockpile abilities ({len(with_abilities)}):\n\n"
         + "\n\n".join(_describe(t, abilities[t.id])
                       for t in with_abilities)
+        + feedback_text
     )
     try:
         result = agent.invoke(
