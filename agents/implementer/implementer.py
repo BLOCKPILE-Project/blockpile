@@ -38,6 +38,8 @@ How the scripts exchange values:
   NAME=value, and nothing else. Any process it leaves
   running must be detached, with its output redirected.
 - All the other scripts read these environment variables.
+- Read no other environment variables. Any other value a
+  script needs is a local variable set inside that script.
 
 Exit codes:
 - defense: 0 on success, 1 if the action failed,
@@ -86,9 +88,6 @@ Safety and correctness:
 - test_cleanup may remove only what test_setup created.
   Before it kills or deletes, verify that the target
   really is the test target, and refuse anything else.
-- test_cleanup may remove only what test_setup created.
-  Before it kills or deletes, verify that the target
-  really is the test target, and refuse anything else.
 - test_setup must refuse to start if something already
   exists at the test target. Never delete it.
 - If the defense records what it created, only root may
@@ -120,7 +119,7 @@ def run_implementer(
         content += (
             "\n\nYour previous scripts:\n"
             f"{previous.model_dump_json(indent=2)}\n\n"
-            f"A review found these problems:\n{feedback}\n\n"
+            f"A review or a test found these problems:\n{feedback}\n\n"
             "Fix all of them. Keep everything that already works, "
             "and return all the scripts."
         )
