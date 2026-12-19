@@ -7,9 +7,11 @@ from langchain.agents import create_agent
 
 from agents.planner.models import DefensePlan
 from integrations.d3fend.d3fend_client import get_technique
+from common.run_log import run_logged
 
 # Load the API key from .env
 load_dotenv()
+
 
 # Plans are saved in <project>/output/<technique ID>/plan.json
 OUTPUT_DIR = Path(__file__).resolve().parents[2] / "output"
@@ -88,10 +90,9 @@ def run_planner(
         f"Definition: {technique.definition or 'Not provided'}\n"
         f"Target machine: {environment}"
     )
-    result = agent.invoke(
-        {"messages": [{"role": "user", "content": task}]}
+    plan = run_logged(
+        agent, "planner", technique.id, SYSTEM_PROMPT, task
     )
-    plan = result["structured_response"]
     # These facts come from our input, not from the model
     plan.technique_id = technique.id
     plan.technique = technique.name
