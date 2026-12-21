@@ -1,196 +1,236 @@
-"""Tests of the analyzer, with invented reports. No model is called.
+"""Tests of the Analyzer, with invented Caldera reports. No model is
+called and Caldera is not needed.
 
-    python -m unittest tests.test_analyzer
+    python -m unittest tests.test_analyzer -v
 """
-import json
-import tempfile
+import base64
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
-from agents.analyzer import analyzer
-from agents.analyzer.models import Judgment, Judgments
+from agents.analyzer.analyzer import (
+    analyze_reports,
+    discover_reports,
+    format_result,
+)
+from agents.analyzer.reports import REPO_ROOT
 
-DENIED = "cat: /srv/secret: Permission denied"
-
-
-def step(name, minute, status=0, out=None, err="", attack="T1005",
-         ability=None, command=None):
-    raw = {"link_id": f"{name}{minute}", "ability_id": ability or name,
-           "command": command or name, "plaintext_command": command or name,
-           "delegated": f"2026-12-20T10:{minute:02}:00Z",
-           "run": f"2026-12-20T10:{minute:02}:05Z", "status": status,
-           "platform": "linux", "executor": "sh", "pid": 1,
-           "description": "", "name": name,
-           "attack": {"tactic": "x", "technique_name": "x",
-                      "technique_id": attack}}
-    if out is not None:
-        raw["output"] = {"stdout": out, "stderr": err, "exit_code": ""}
-    return raw
+T = "2026-12-21T10:00:{:02d}Z"
 
 
-def report(name, steps, hour="10"):
-    return {"name": name, "start": f"2026-12-20T{hour}:00:00Z",
-            "host_group": [{"paw": "p", "host": "lab"}],
+def b64(text):
+    return base64.b64encode(text.encode()).decode()
+
+
+def step(name, minute, status=0, err="", tid="T1552.003",
+         tactic="credential-access", cmd="cat /home/v/.h", ability="h1"):
+    return {"ability_id": ability, "name": name, "command": b64(cmd),
+            "status": status,
+            "output": {"stdout": "" if status else "secret", "stderr": err,
+                       "exit_code": status},
+            "delegated": T.format(minute), "run": T.format(minute + 1),
+            "attack": {"tactic": tactic, "technique_id": tid,
+                       "technique_name": name}}
+
+
+def defense(minute, status=0, out="SUCCESS: done", tid="D3-LFP",
+            tactic="isolate", cmd="export TARGET_PATH=/home/v/.h; "
+            "bash defense.sh && bash success_check.sh"):
+    return {"ability_id": "def", "name": f"{tid} defense", "command": b64(cmd),
+            "status": status,
+            "output": {"stdout": out, "stderr": "", "exit_code": status},
+            "delegated": T.format(minute), "run": T.format(minute + 1),
+            "attack": {"tactic": tactic, "technique_id": tid,
+                       "technique_name": "x"}}
+
+
+def check(minute, ok=True, tid="D3-TESTD", tactic="detect"):
+    return {"ability_id": "chk", "name": f"{tid} success_check",
+            "command": b64("bash success_check.sh"), "status": 0 if ok else 1,
+            "output": {"stdout": "SUCCESS: seen" if ok else "ERROR: nothing",
+                       "stderr": "", "exit_code": 0 if ok else 1},
+            "delegated": T.format(minute), "run": T.format(minute + 1),
+            "attack": {"tactic": tactic, "technique_id": tid,
+                       "technique_name": "x"}}
+
+
+def report(steps, name="op", start=None, adversary="a", user="kali"):
+    return {"name": name, "start": start or T.format(0),
+            "adversary": {"adversary_id": adversary},
+            "host_group": [{"paw": "p", "host": "kali", "username": user}],
             "steps": {"p": {"steps": steps}}, "skipped_abilities": []}
 
 
-def fake_model(technique_id, content):
-    """Answers like a good model: denied means stopped."""
-    answers = []
-    for block in content.split("=== S")[1:]:
-        denied = "Permission denied" in block
-        answers.append(Judgment(
-            step="S" + block.split(" ===")[0],
-            outcome="stopped" if denied else "achieved",
-            evidence="Permission denied" if denied else "token", reason="r"))
-    return Judgments(judgments=answers)
+READ_OK = step("Read history", 0)
+DENIED = step("Read history", 30, 1, "cat: /home/v/.h: Permission denied")
+STILL_OK = step("Read history", 30)
 
 
-class AnalyzerTest(unittest.TestCase):
-    def setUp(self):
-        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.object(analyzer, "OUTPUT_DIR", self.folder))
-
-    def run_on(self, *reports, model=fake_model, **options):
-        paths = []
-        for i, data in enumerate(reports):
-            paths.append(self.folder / f"r{i}.json")
-            paths[-1].write_text(json.dumps(data), encoding="utf-8")
-        with patch.object(analyzer, "_ask_model", model):
-            return analyzer.run_analyzer(paths, **options)
-
-    def test_blocked_attack_gets_100(self):
-        runs = [report(f"d{i}", [
-            step("steal", 1, 0, "token"),
-            step("D3-LFP defense", 2, 0, "OK", attack="D3-LFP"),
-            step("D3-LFP success_check", 3, 0, "OK", attack="D3-LFP"),
-            # Exit status 0, but the output shows that it was denied
-            step("steal", 4, 0, "", DENIED)], hour=f"1{i}") for i in range(3)]
-        result = self.run_on(*runs)[0]
-        self.assertEqual((result.score, result.confidence), (100, "high"))
-
-    def test_attack_that_still_works_gets_0(self):
-        result = self.run_on(
-            report("base", [step("steal", 1, 0, "token")]),
-            report("def", [step("D3-LFP defense", 2, attack="D3-LFP"),
-                           step("steal", 3, 0, "token")], "11"))[0]
-        self.assertEqual(result.score, 0)
-
-    def test_half_blocked(self):
-        runs = [report(f"r{i}", [
-            step("steal", 1, 0, "token"), step("D3-LFP", 2),
-            step("steal", 3, 0, "token" if i else "", "" if i else DENIED)],
-            hour=f"1{i}") for i in range(2)]
-        self.assertEqual(self.run_on(*runs)[0].score, 50)
-
-    def test_attack_broken_without_defense_gives_no_score(self):
-        result = self.run_on(report("r", [
-            step("steal", 1, 1, "", DENIED), step("D3-LFP", 2),
-            step("steal", 3, 1, "", DENIED)]))[0]
-        self.assertIsNone(result.score)
-        self.assertEqual(result.confidence, "none")
-
-    def test_no_baseline_is_low_confidence(self):
-        result = self.run_on(report("r", [
-            step("D3-LFP", 2), step("steal", 3, 1, "", DENIED)]))[0]
-        self.assertEqual((result.score, result.confidence), (100, "low"))
-
-    def test_eviction_uses_success_check(self):
-        result = self.run_on(report("r", [
-            step("start miner", 1),
-            step("D3-PT defense", 2, attack="D3-PT"),
-            step("D3-PT success_check", 3, 0, attack="D3-PT")]))[0]
-        self.assertEqual(result.score, 100)
-        self.assertNotEqual(result.confidence, "high")
-
-    def test_rollback_ends_the_defense(self):
-        result = self.run_on(report("r", [
-            step("steal", 1, 0, "token"), step("D3-LFP", 2, command="a"),
-            step("steal", 3, 1, "", DENIED),
-            step("D3-LFP", 4, command="undo"),
-            step("steal", 5, 0, "token")]))[0]
-        self.assertEqual(result.score, 100)
-
-    def test_stockpile_cleanup_is_not_an_attack(self):
-        ability = next(
-            a for a in json.loads(
-                analyzer_stockpile().read_text(encoding="utf-8"))
-            if a["cleanup"] == "rm -rf staged" and a["platform"] == "linux")
-        result = self.run_on(report("r", [
-            step("stage", 1, 0, ability=ability["id"]), step("D3-LFP", 2),
-            step("stage", 3, 1, ability=ability["id"]),
-            step("stage", 4, 0, ability=ability["id"],
-                 command="rm -rf staged")]))[0]
-        self.assertEqual(result.score, 100)
-
-    def test_invented_evidence_is_not_used(self):
-        def liar(technique_id, content):
-            answers = fake_model(technique_id, content)
-            for judgment in answers.judgments:
-                judgment.evidence = "not in the log"
-            return answers
-        result = self.run_on(report("r", [
-            step("steal", 1, 0, "token"), step("D3-LFP", 2),
-            step("steal", 3, 1, "", DENIED)]), model=liar)[0]
-        self.assertIsNone(result.score)
-
-    def test_event_logs_and_report_count_once(self):
-        steps = [step("steal", 1, 0, "token"), step("D3-LFP", 2),
-                 step("steal", 3, 1, "", DENIED)]
-        events = [{
-            "plaintext_command": s["plaintext_command"],
-            "delegated_timestamp": s["delegated"], "status": s["status"],
-            "agent_metadata": {"paw": "p", "host": "lab"},
-            "ability_metadata": {"ability_id": s["ability_id"],
-                                 "ability_name": s["name"]},
-            "operation_metadata": {"operation_name": "r",
-                                   "operation_start": "2026-12-20T10:00:00Z"},
-            "attack_metadata": s["attack"],
-            **({"output": s["output"]} if "output" in s else {}),
-        } for s in steps]
-        result = self.run_on(report("r", steps), events)[0]
-        self.assertEqual(result.score, 100)
-        self.assertEqual(len(result.attacks[0].attempts), 2)
-
-    def test_defense_outside_the_operation(self):
-        result = self.run_on(
-            report("base", [step("steal", 1, 0, "token")]),
-            report("def", [step("steal", 1, 1, "", DENIED)], "11"),
-            defended={"r1.json": "D3-LFP"})[0]
-        self.assertEqual(result.score, 100)
-
-    def test_three_separate_operations(self):
-        base = report("1", [step("steal", 1, 0, "token")], "10")
-        after = report("3", [step("steal", 1, 1, "", DENIED)], "12")
-        named = report("2", [step("D3-LFP defense", 1, attack="D3-LFP")], "11")
-        unnamed = report("2", [step("protect file", 1)], "11")
-        for result in (
-            self.run_on(base, named, after)[0],
-            self.run_on(base, unnamed, after,
-                        defense_reports={"r1.json": "D3-LFP"})[0],
-        ):
-            attack, = result.attacks
-            self.assertEqual((attack.success_before, attack.success_after,
-                              result.score), (1, 0, 100))
-
-    def test_baseline_after_a_restored_machine(self):
-        result = self.run_on(
-            report("2", [step("D3-LFP", 1)], "11"),
-            report("3", [step("steal", 1, 1, "", DENIED)], "12"),
-            report("1", [step("steal", 1, 0, "token")], "13"),
-            baseline={"r2.json"})[0]
-        self.assertEqual(result.attacks[0].success_before, 1)
-        self.assertEqual(result.score, 100)
-
-    def test_no_defense_explains_what_to_do(self):
-        with self.assertRaisesRegex(ValueError, "steal"):
-            self.run_on(report("r", [step("steal", 1)]))
+def run(*reports):
+    result = analyze_reports(list(reports), output_dir="/nonexistent")
+    print("\n" + format_result(result))
+    return result
 
 
-def analyzer_stockpile():
-    from integrations.caldera.stockpile_client import STOCKPILE_FILE
-    return STOCKPILE_FILE
+class TestPrevent(unittest.TestCase):
+    def test_blocked_attack_passes(self):
+        r = run(report([READ_OK]), report([defense(10)]), report([DENIED]))
+        self.assertEqual((r.tactic, r.score, r.route),
+                         ("Isolate", 100.0, "passed"))
+        self.assertIn("/home/v/.h", " ".join(r.evidence))
+
+    def test_attack_that_still_works_fails(self):
+        r = run(report([READ_OK]), report([defense(10)]), report([STILL_OK]))
+        self.assertEqual((r.verdict, r.route), ("FAIL", "reimplement"))
+        for secret in ("Read history", "cat /home/v/.h", "T1552"):
+            self.assertNotIn(secret, r.defense_feedback)
+
+    def test_one_operation_with_the_defense_inside(self):
+        r = run(report([READ_OK, defense(10), DENIED]))
+        self.assertEqual(r.score, 100.0)
+
+    def test_partial_score(self):
+        second = step("Copy history", 31, ability="h2",
+                      cmd="cp /home/v/.h /tmp/x")
+        r = run(report([READ_OK, dict(second, delegated=T.format(1),
+                                      run=T.format(2))]),
+                report([defense(10)]), report([DENIED, second]))
+        self.assertEqual(r.verdict, "PARTIAL")
+
+    def test_harden_by_tactic_in_report(self):
+        d = defense(10, tid="D3-TESTH", tactic="harden")
+        r = run(report([READ_OK]), report([d]), report([DENIED]))
+        self.assertEqual((r.tactic, r.route), ("Harden", "passed"))
+
+    def test_event_logs_format(self):
+        events = [{"command": b64("whoami"), "status": 0,
+                   "delegated_timestamp": T.format(0),
+                   "finished_timestamp": T.format(1),
+                   "agent_metadata": {"paw": "p", "host": "kali"},
+                   "ability_metadata": {"ability_id": "w",
+                                        "ability_name": "whoami"},
+                   "attack_metadata": {"tactic": "discovery",
+                                       "technique_id": "T1033"}}]
+        r = run(events, report([defense(10)]))
+        self.assertEqual(r.steps_total, 0)   # whoami was before the defense
+
+
+class TestRoute(unittest.TestCase):
+    def test_attack_failed_before_the_defense_is_rerun(self):
+        early = dict(DENIED, delegated=T.format(0), run=T.format(1))
+        r = run(report([early]), report([defense(10)]), report([DENIED]))
+        self.assertEqual(r.route, "rerun")
+
+    def test_refused_values_is_rebind(self):
+        r = run(report([READ_OK]), report([defense(10, 2, "ERROR: Missing")]),
+                report([DENIED]))
+        self.assertEqual(r.route, "rebind")
+
+    def test_other_resource_is_rebind(self):
+        other = defense(10, cmd="export TARGET_PATH=/srv/other; bash defense.sh")
+        r = run(report([READ_OK]), report([other]), report([STILL_OK]))
+        self.assertEqual(r.route, "rebind")
+
+    def test_other_user_after_is_rerun(self):
+        r = run(report([READ_OK], user="kali"), report([defense(10)]),
+                report([DENIED], user="root"))
+        self.assertEqual(r.route, "rerun")
+
+    def test_failed_defense_is_reimplement(self):
+        r = run(report([READ_OK]), report([defense(10, 1, "ERROR: no root")]),
+                report([DENIED]))
+        self.assertEqual(r.route, "reimplement")
+        self.assertIn("defense step itself failed", r.warnings[0])
+
+    def test_no_defense_in_reports(self):
+        with self.assertRaisesRegex(ValueError, "No defense step"):
+            run(report([READ_OK]))
+
+
+class TestSuccessCheck(unittest.TestCase):
+    def detect_defense(self):
+        return defense(10, tid="D3-TESTD", tactic="detect",
+                       cmd="bash defense.sh")
+
+    def test_detect_passes_when_check_after_attack_passes(self):
+        r = run(report([READ_OK]), report([self.detect_defense()]),
+                report([STILL_OK]), report([check(40)]))
+        self.assertEqual((r.tactic, r.route), ("Detect", "passed"))
+
+    def test_detect_fails_when_check_after_attack_fails(self):
+        r = run(report([READ_OK]), report([self.detect_defense()]),
+                report([STILL_OK]), report([check(40, ok=False)]))
+        self.assertEqual((r.verdict, r.route), ("FAIL", "reimplement"))
+
+    def test_detect_check_before_the_attack_does_not_count(self):
+        d = defense(10, tid="D3-TESTD", tactic="detect")  # defense && check
+        r = run(report([READ_OK]), report([d]), report([STILL_OK]))
+        self.assertEqual((r.verdict, r.route), ("INCONCLUSIVE", "rerun"))
+
+    def test_evict_attack_first_uses_check(self):
+        d = defense(10, tid="D3-PT", tactic="evict")
+        r = run(report([READ_OK]), report([d]))
+        self.assertEqual((r.tactic, r.route), ("Evict", "passed"))
+
+    def test_restore_failed_check(self):
+        d = defense(10, 1, "ERROR: still broken", tid="D3-TESTR",
+                    tactic="restore")
+        r = run(report([READ_OK]), report([d]))
+        self.assertNotEqual(r.route, "passed")
+
+
+class TestCaldera(unittest.TestCase):
+    def caldera(self, reports):
+        ops = [{"id": r["name"], "name": r["name"]} for r in reports]
+        by_id = {r["name"]: r for r in reports}
+        return (patch("integrations.caldera.caldera_api.list_operations",
+                      lambda: ops),
+                patch("integrations.caldera.caldera_api.fetch_report",
+                      lambda i: by_id[i]))
+
+    def test_finds_the_test_of_each_defense(self):
+        pt = defense(70, tid="D3-PT", tactic="evict")
+        a, b = self.caldera([
+            report([READ_OK], "old", "2026-12-09T09:00:00Z", "other"),
+            report([READ_OK], "1-before", T.format(0), "hist"),
+            report([defense(10)], "2-defense", T.format(10), "def"),
+            report([DENIED], "3-after", T.format(30), "hist"),
+            report([pt], "pt", "2026-12-21T11:00:00Z", "x")])
+        with a, b:
+            lfp = [r["name"] for r in discover_reports("d3-lfp")]
+            pt_found = [r["name"] for r in discover_reports("D3-PT")]
+            none = discover_reports("D3-DF")
+        self.assertEqual(lfp, ["1-before", "2-defense", "3-after"])
+        self.assertEqual(pt_found[-1], "pt")
+        self.assertEqual(none, [])
+
+    def test_finds_a_success_check_after_the_attack(self):
+        d = defense(10, tid="D3-TESTD", tactic="detect", cmd="bash defense.sh")
+        a, b = self.caldera([report([READ_OK], "b", T.format(0), "h"),
+                             report([d], "d", T.format(10), "x"),
+                             report([STILL_OK], "a", T.format(30), "h"),
+                             report([check(40)], "v", T.format(40), "y")])
+        with a, b:
+            names = [r["name"] for r in discover_reports("D3-TESTD")]
+        self.assertEqual(names, ["b", "d", "a", "v"])
+
+    def test_operation_names_are_fetched(self):
+        a, b = self.caldera([report([READ_OK], "1-b"),
+                             report([defense(10)], "2-d"),
+                             report([DENIED], "3-a")])
+        with a, b, patch("integrations.caldera.caldera_api.find_operation",
+                         lambda ref: {"id": ref, "name": ref}):
+            r = run("1-b", "2-d", "3-a")
+        self.assertEqual(r.route, "passed")
+
+    def test_real_reports_if_present(self):
+        files = sorted((REPO_ROOT / "output" / "D3-LFP" / "reports")
+                       .glob("*.json")) or sorted(
+            (REPO_ROOT / "samples").glob("*_report.json"))
+        if len(files) < 2:
+            self.skipTest("no saved reports of D3-LFP")
+        r = analyze_reports(files)
+        print("\n" + format_result(r))
+        self.assertIsNotNone(r.score)
 
 
 if __name__ == "__main__":

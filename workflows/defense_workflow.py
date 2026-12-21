@@ -1,5 +1,6 @@
 """Connects the agents with LangGraph:
-planner -> implementer -> evaluation -> attack selector -> compatibility.
+planner -> implementer -> evaluation -> attack selector -> compatibility
+-> analyzer.
 
 The evaluation sends weak scripts back to the implementer, up to
 MAX_REVIEW_ATTEMPTS times. Only scripts that passed the review are
@@ -9,12 +10,23 @@ The compatibility check sends the pipeline back when the pair fails:
 to the binder (inside the check), to the implementer, or to the
 attack selector. Each way back has a limit, so it never loops forever.
 
-A saved plan and saved scripts are reused. Add --new to start over."""
+A saved plan and saved scripts are reused. Add --new to start over.
+
+The analyzer scores the Caldera reports of the test and decides the
+next step: passed, rebind, reimplement or rerun. If the reports are
+not there yet the workflow stops and says where to put them. Then
+score them alone, with no model call:
+    python -m workflows.defense_workflow D3-LFP --analyze
+or fetch them from Caldera by operation name:
+    python -m workflows.defense_workflow D3-LFP --analyze 1-baseline \
+        2-defense 3-attack-after
+"""
 import sys
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from agents.analyzer.analyzer import missing_reports_message, run_analysis
 from agents.attack_selector.attack_selector import (
     run_attack_selector,
     save_selection,
@@ -71,7 +83,10 @@ class WorkflowState(TypedDict, total=False):
     excluded: list[str]
     # How many times each way back was taken
     retries: dict[str, int]
-    # At the end: compatible, incompatible or rejected_by_review
+    # The analyzer's result, as a dict
+    analysis: dict | None
+    # At the end: analyzed, waiting_for_caldera, incompatible or
+    # rejected_by_review
     status: str
 
 
@@ -242,6 +257,15 @@ def compatibility_step(state: WorkflowState) -> dict:
     return update
 
 
+def analyzer_step(state: WorkflowState) -> dict:
+    print("Analyzing the Caldera reports...")
+    result = run_analysis(state["technique_id"])
+    if result is None:
+        print(missing_reports_message(state["technique_id"]))
+        return {"analysis": None, "status": "waiting_for_caldera"}
+    return {"analysis": result.to_dict(), "status": "analyzed"}
+
+
 # 4. The decisions
 def after_planner(state: WorkflowState) -> str:
     if not state["plan"].feasible:
@@ -265,6 +289,8 @@ def after_finish_review(state: WorkflowState) -> str:
 
 
 def after_compatibility(state: WorkflowState) -> str:
+    if state.get("status") == "compatible":
+        return "analyzer"
     if state.get("status"):
         return END
     return {
@@ -283,6 +309,7 @@ def build_workflow():
     graph.add_node("finish_review", finish_review_step)
     graph.add_node("attack_selector", attack_selector_step)
     graph.add_node("compatibility", compatibility_step)
+    graph.add_node("analyzer", analyzer_step)
 
     graph.add_edge(START, "planner")
     graph.add_conditional_edges(
@@ -299,19 +326,32 @@ def build_workflow():
     graph.add_edge("attack_selector", "compatibility")
     graph.add_conditional_edges(
         "compatibility", after_compatibility,
-        ["compatibility", "implementer", "attack_selector", END],
+        ["compatibility", "implementer", "attack_selector", "analyzer", END],
     )
+    graph.add_edge("analyzer", END)
     return graph.compile()
 
 
 # 6. Runs only when you execute this module directly
 if __name__ == "__main__":
     start_over = "--new" in sys.argv
-    arguments = [word for word in sys.argv[1:] if word != "--new"]
+    analyze_only = "--analyze" in sys.argv
+    arguments = [word for word in sys.argv[1:]
+                 if word not in ("--new", "--analyze")]
+    # After --analyze: Caldera operation names / ids or report files
+    report_refs = arguments[1:] if analyze_only else []
     if arguments:
         chosen_id = arguments[0]
     else:
         chosen_id = input("D3FEND technique ID (for example D3-DF): ")
+
+    # Only score the Caldera reports. No model is called
+    if analyze_only:
+        try:
+            analysis = run_analysis(chosen_id, report_refs)
+        except ValueError as error:
+            sys.exit(str(error))
+        sys.exit(0 if analysis else missing_reports_message(chosen_id))
     # Optional second argument: the machine under attack
     environment = arguments[1] if len(arguments) > 1 else DEFAULT_ENVIRONMENT
 
@@ -338,9 +378,13 @@ if __name__ == "__main__":
         review = result["best_review"]
         print(f"Stopped: the scripts did not pass the review "
               f"(best score {review.score}). No attack was run.")
-    elif result.get("status") == "compatible":
-        print("Done: the defense passed the review and stops the "
-              "chosen attack. Ready for Caldera.")
+    elif result.get("status") == "analyzed":
+        analysis = result["analysis"]
+        print(f"Done: {analysis['route']}, score {analysis['score']} "
+              f"in the Caldera test. Next: {analysis['next_step']}")
+    elif result.get("status") == "waiting_for_caldera":
+        print("The defense is ready. Run it in Caldera, then analyze "
+              "the reports with --analyze.")
     else:
         report = result["report"]
         print(f"Incompatible after {result['retries']}: "

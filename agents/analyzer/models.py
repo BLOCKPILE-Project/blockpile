@@ -1,88 +1,99 @@
-"""The structures of the analyzer: steps, judgments and scores."""
-from typing import Literal
+"""The structures of the Analyzer: what ran in Caldera, and the result."""
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from typing import Any, Optional
 
-from pydantic import BaseModel, Field
+# Caldera link status: 0 success, 1 error, 124 timeout.
+# Negative: the link never ran (paused, discarded, untrusted...)
+STATUS_SUCCESS = 0
+NOT_EXECUTED = {124, -1, -2, -3, -4, -5}
 
-Outcome = Literal["achieved", "partial", "stopped", "unclear"]
+D3FEND_TACTICS = ("Model", "Harden", "Detect", "Isolate",
+                  "Deceive", "Evict", "Restore")
 
 
-# 1. One command from a Caldera report, in the same shape for every format
-class Step(BaseModel):
-    report: str
-    operation: str
-    start: str
-    host: str
+@dataclass
+class Step:
+    """One link of a Caldera operation: one ability on one agent."""
     paw: str
-    time: str
     ability_id: str
     ability_name: str
-    description: str
     attack_tactic: str
-    attack_id: str
-    attack_name: str
+    technique_id: str
+    technique_name: str
     command: str
     status: int
-    has_output: bool
-    stdout: str
-    stderr: str
+    output: str = ""
+    delegated: Optional[datetime] = None
+    finished: Optional[datetime] = None
+    host: Optional[str] = None
+    user: str = ""                 # Linux user of the agent that ran it
+    exit_code: str = ""
 
     @property
-    def key(self) -> str:
-        return f"{self.operation}|{self.paw}|{self.ability_id}|{self.time}"
+    def succeeded(self) -> bool:
+        return self.status == STATUS_SUCCESS
+
+    @property
+    def executed(self) -> bool:
+        return self.status not in NOT_EXECUTED
+
+    @property
+    def time(self) -> Optional[datetime]:
+        return self.finished or self.delegated
+
+    def short(self) -> str:
+        return f"{self.ability_name} [{self.technique_id}] status={self.status}"
 
 
-# 2. The form that the model fills
-class Judgment(BaseModel):
-    """Did one command achieve what it was trying to do?"""
-    step: str = Field(description="The step label, copied exactly")
-    outcome: Outcome = Field(
-        description="achieved: the command got its full result. "
-        "partial: it got only part of it. stopped: it got nothing. "
-        "unclear: the log does not show which"
-    )
-    evidence: str = Field(
-        description="Short text copied exactly from stdout or stderr that "
-        "proves the outcome. Empty if there is no output"
-    )
-    reason: str = Field(description="One sentence")
+@dataclass
+class DefenseEvent:
+    """Something the defense did, read from the reports."""
+    time: Optional[datetime]
+    type: str                      # ran | rollback | success_check
+    details: dict[str, Any] = field(default_factory=dict)
 
 
-class Judgments(BaseModel):
-    """One judgment for every step."""
-    judgments: list[Judgment]
-
-
-# 3. The final result. Our code calculates it, not the model
-class Attempt(BaseModel):
-    """One run of an attack, and what we decided about it."""
-    phase: Literal["before", "after"]
-    operation: str
-    host: str
-    time: str
-    outcome: Outcome
-    evidence: str
-    reason: str
-    decided_by: Literal["llm", "status", "success_check"]
-
-
-class AttackScore(BaseModel):
-    """How well the defense did against one attack ability."""
-    ability_id: str
-    ability_name: str
-    attack_id: str
-    attack_name: str
-    success_before: float | None
-    success_after: float | None
-    score: int | None
-    attempts: list[Attempt]
-
-
-class DefenseAnalysis(BaseModel):
-    """The score of one D3FEND technique, saved as analysis.json."""
+@dataclass
+class DefenseContext:
+    """Everything the reports say about the defense that ran."""
     technique_id: str
-    technique: str
     tactic: str
-    score: int | None = Field(description="0-100. None if not measurable")
-    confidence: Literal["high", "medium", "low", "none"]
-    attacks: list[AttackScore]
-    notes: list[str]
+    technique_name: str = ""
+    activated_at: Optional[datetime] = None
+    targets: dict[str, list[str]] = field(default_factory=dict)
+    events: list[DefenseEvent] = field(default_factory=list)
+    params: dict[str, Any] = field(default_factory=dict)
+
+    def events_of(self, *types: str) -> list[DefenseEvent]:
+        return [e for e in self.events if e.type in types]
+
+
+@dataclass
+class Criterion:
+    name: str
+    value: Optional[float]         # 0..1, None = could not be measured
+    weight: float
+    note: str = ""
+
+
+@dataclass
+class AnalysisResult:
+    defense_id: str
+    tactic: str
+    score: Optional[float]         # 0..100, None = inconclusive
+    verdict: str                   # SUCCESS | PARTIAL | FAIL | INCONCLUSIVE
+    criteria: list[Criterion]
+    evidence: list[str]
+    warnings: list[str]
+    steps_total: int
+    steps_relevant: int
+    # What the pipeline does next
+    route: str = ""                # passed | rebind | reimplement | rerun
+    route_reason: str = ""
+    defense_feedback: str = ""     # for the implementer; never names the attack
+    next_step: str = ""
+    reports: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
