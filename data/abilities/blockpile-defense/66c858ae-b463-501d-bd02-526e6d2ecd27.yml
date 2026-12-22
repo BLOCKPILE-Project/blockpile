@@ -1,0 +1,17 @@
+- id: 66c858ae-b463-501d-bd02-526e6d2ecd27
+  name: BLOCKPILE D3-LFP success check
+  description: Verify with stat -c '%a' target_path that permissions match desired_mode,
+    and confirm that an unprivileged user (e.g., su -s /bin/bash nobody -c 'cat target_path')
+    is denied access while root retains control.
+  tactic: blockpile-defense
+  technique:
+    attack_id: D3-LFP
+    name: Local File Permissions
+  privilege: Elevated
+  platforms:
+    linux:
+      sh:
+        command: chmod +x d3-lfp-success_check.sh; TARGET_PATH=/home/testuser/.bash_history
+          DESIRED_MODE=0600 ./d3-lfp-success_check.sh
+        payloads:
+        - d3-lfp-success_check.sh

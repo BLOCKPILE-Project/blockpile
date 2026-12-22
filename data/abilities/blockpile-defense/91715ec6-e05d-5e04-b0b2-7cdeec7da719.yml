@@ -1,0 +1,16 @@
+- id: 91715ec6-e05d-5e04-b0b2-7cdeec7da719
+  name: BLOCKPILE D3-LFP rollback
+  description: Read the saved octal mode and ownership from /var/run/lfp_target_path.bak,
+    restore permissions using chmod and chown, and then remove the backup state file.
+  tactic: blockpile-defense
+  technique:
+    attack_id: D3-LFP
+    name: Local File Permissions
+  privilege: Elevated
+  platforms:
+    linux:
+      sh:
+        command: chmod +x d3-lfp-rollback.sh; TARGET_PATH=/home/testuser/.bash_history
+          DESIRED_MODE=0600 ./d3-lfp-rollback.sh
+        payloads:
+        - d3-lfp-rollback.sh
