@@ -1,0 +1,23 @@
+{
+  "D3-LFP": {
+    "technique": "Local File Permissions",
+    "tactic": "Isolate",
+    "score": 100.0,
+    "added": "2026-12-22T11:45:24+02:00",
+    "abilities": {
+      "defense": "1fda55b9-a58d-51d4-aef0-992432be6ab0",
+      "success_check": "66c858ae-b463-501d-bd02-526e6d2ecd27",
+      "rollback": "91715ec6-e05d-5e04-b0b2-7cdeec7da719"
+    },
+    "tested_with": {
+      "/home/shaha/projects/blockpile/output/D3-LFP/reports/1-D3-LFP-after-1.json": "D3-LFP-after-1",
+      "/home/shaha/projects/blockpile/output/D3-LFP/reports/2-D3-LFP-before-1.json": "D3-LFP-before-1",
+      "/home/shaha/projects/blockpile/output/D3-LFP/reports/3-D3-LFP-before-2.json": "D3-LFP-before-2",
+      "/home/shaha/projects/blockpile/output/D3-LFP/reports/4-D3-LFP-defense-1.json": "D3-LFP-defense-1"
+    },
+    "parameters": {
+      "TARGET_PATH": "/home/testuser/.bash_history",
+      "DESIRED_MODE": "0600"
+    }
+  }
+}

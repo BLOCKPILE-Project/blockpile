@@ -1,0 +1,16 @@
+- id: 1fda55b9-a58d-51d4-aef0-992432be6ab0
+  name: BLOCKPILE D3-LFP defense
+  description: Restrict access permissions on a specified file or directory to isolate
+    sensitive system resources from unauthorized local users.
+  tactic: blockpile-defense
+  technique:
+    attack_id: D3-LFP
+    name: Local File Permissions
+  privilege: Elevated
+  platforms:
+    linux:
+      sh:
+        command: chmod +x d3-lfp-defense.sh; TARGET_PATH=/home/testuser/.bash_history
+          DESIRED_MODE=0600 ./d3-lfp-defense.sh
+        payloads:
+        - d3-lfp-defense.sh
