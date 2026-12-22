@@ -1,6 +1,6 @@
 """Connects the agents with LangGraph:
 planner -> implementer -> evaluation -> attack selector -> compatibility
--> analyzer.
+-> (stop: manual run in Caldera) -> analyzer -> library or implementer.
 
 The evaluation sends weak scripts back to the implementer, up to
 MAX_REVIEW_ATTEMPTS times. Only scripts that passed the review are
@@ -9,30 +9,51 @@ tested with an attack.
 The compatibility check sends the pipeline back when the pair fails:
 to the binder (inside the check), to the implementer, or to the
 attack selector. Each way back has a limit, so it never loops forever.
+When the pair is compatible the workflow stops: the defense is ready
+for the manual run in Caldera.
+
+After the Caldera run, continue from the analyzer:
+    python -m workflows.defense_workflow D3-LFP --analyze
+or name the Caldera operations (or report files) to analyze:
+    python -m workflows.defense_workflow D3-LFP --analyze op1 op2 op3
+The analyzer scores the reports of the current scripts, and then:
+  passed       the defense goes into the library (data/, as Caldera
+               abilities of the plugin)
+  reimplement  back to the implementer with the analyzer's feedback,
+               through the review and the compatibility check, and the
+               workflow stops again for a new Caldera run. After
+               MAX_CALDERA_ATTEMPTS such rounds in a row it gives up.
+  rerun        the Caldera test itself is not valid; fix it and run
+               --analyze again. The defense is not changed.
+Only score, with no model call and no library:  --score-only
+
+When a defense is ready, the values to use in Caldera are printed. To
+print them again for a saved defense (nothing runs, no file changes):
+    python -m workflows.defense_workflow D3-LFP --values
 
 A saved plan and saved scripts are reused. Add --new to start over.
-
-The analyzer scores the Caldera reports of the test and decides the
-next step: passed, rebind, reimplement or rerun. If the reports are
-not there yet the workflow stops and says where to put them. Then
-score them alone, with no model call:
-    python -m workflows.defense_workflow D3-LFP --analyze
-or fetch them from Caldera by operation name:
-    python -m workflows.defense_workflow D3-LFP --analyze 1-baseline \
-        2-defense 3-attack-after
 """
+import json
+import shlex
 import sys
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from agents.analyzer.analyzer import missing_reports_message, run_analysis
+from agents.analyzer.analyzer import (
+    failed_attempts,
+    missing_reports_message,
+    run_analysis,
+)
+from agents.analyzer.library import add_to_library
+from agents.analyzer.models import AnalysisResult
 from agents.attack_selector.attack_selector import (
     run_attack_selector,
     save_selection,
 )
 from agents.attack_selector.models import AttackSelection
 from agents.compatibility.compatibility import run_compatibility, save_report
+from agents.compatibility.inputs import parameter_names
 from agents.compatibility.models import CompatibilityReport
 from agents.evaluation.evaluation import (
     load_scripts,
@@ -60,6 +81,10 @@ MAX_REVIEW_ATTEMPTS = 3
 # How many times each way back from the compatibility check may be taken
 MAX_RETRIES = {"rebind": 3, "reimplement": 3, "reselect": 3}
 
+# How many Caldera tests in a row may send the defense back to the
+# implementer before the workflow gives up
+MAX_CALDERA_ATTEMPTS = 3
+
 
 # 1. The information that moves between the steps
 class WorkflowState(TypedDict, total=False):
@@ -83,10 +108,11 @@ class WorkflowState(TypedDict, total=False):
     excluded: list[str]
     # How many times each way back was taken
     retries: dict[str, int]
-    # The analyzer's result, as a dict
-    analysis: dict | None
-    # At the end: analyzed, waiting_for_caldera, incompatible or
-    # rejected_by_review
+    # The analyzer: Caldera operations or report files, and the result
+    report_refs: list[str]
+    analysis: AnalysisResult | None
+    # At the end: waiting_for_caldera, in_library, rerun_caldera,
+    # failed_in_caldera, incompatible or rejected_by_review
     status: str
 
 
@@ -224,7 +250,8 @@ def compatibility_step(state: WorkflowState) -> dict:
     update: dict = {"report": report, "implementer_feedback": ""}
     route = verdict.verdict
     if route == "compatible":
-        update["status"] = "compatible"
+        # Ready for the manual run in Caldera; the analyzer goes on later
+        update["status"] = "waiting_for_caldera"
         return update
 
     retries = dict(state.get("retries", {}))
@@ -258,12 +285,33 @@ def compatibility_step(state: WorkflowState) -> dict:
 
 
 def analyzer_step(state: WorkflowState) -> dict:
+    technique_id = state["technique_id"]
     print("Analyzing the Caldera reports...")
-    result = run_analysis(state["technique_id"])
+    result = run_analysis(technique_id, state.get("report_refs") or None)
     if result is None:
-        print(missing_reports_message(state["technique_id"]))
+        print(missing_reports_message(technique_id))
         return {"analysis": None, "status": "waiting_for_caldera"}
-    return {"analysis": result.to_dict(), "status": "analyzed"}
+    update: dict = {"analysis": result}
+    if result.route == "rerun":
+        update["status"] = "rerun_caldera"
+    elif result.route == "reimplement":
+        if failed_attempts(technique_id) >= MAX_CALDERA_ATTEMPTS:
+            update["status"] = "failed_in_caldera"
+            return update
+        update.update({
+            "implementer_feedback": result.defense_feedback,
+            # A new review loop for the new scripts
+            "review": None, "review_attempts": 0,
+            "best_review": None, "best_scripts": None,
+            "status": "",
+        })
+    return update
+
+
+def library_step(state: WorkflowState) -> dict:
+    files = add_to_library(state["analysis"])
+    print("Added to the library: " + ", ".join(str(f) for f in files))
+    return {"status": "in_library"}
 
 
 # 4. The decisions
@@ -289,8 +337,6 @@ def after_finish_review(state: WorkflowState) -> str:
 
 
 def after_compatibility(state: WorkflowState) -> str:
-    if state.get("status") == "compatible":
-        return "analyzer"
     if state.get("status"):
         return END
     return {
@@ -300,8 +346,16 @@ def after_compatibility(state: WorkflowState) -> str:
     }[state["report"].verdict.verdict]
 
 
+def after_analyzer(state: WorkflowState) -> str:
+    if state.get("status"):
+        return END
+    return {"passed": "library",
+            "reimplement": "implementer"}[state["analysis"].route]
+
+
 # 5. The graph: which step runs after which
-def build_workflow():
+def build_workflow(entry: str = "planner"):
+    """entry: "planner" for a new run, "analyzer" after Caldera."""
     graph = StateGraph(WorkflowState)
     graph.add_node("planner", planner_step)
     graph.add_node("implementer", implementer_step)
@@ -310,8 +364,9 @@ def build_workflow():
     graph.add_node("attack_selector", attack_selector_step)
     graph.add_node("compatibility", compatibility_step)
     graph.add_node("analyzer", analyzer_step)
+    graph.add_node("library", library_step)
 
-    graph.add_edge(START, "planner")
+    graph.add_edge(START, entry)
     graph.add_conditional_edges(
         "planner", after_planner, ["implementer", "evaluation", END]
     )
@@ -326,42 +381,156 @@ def build_workflow():
     graph.add_edge("attack_selector", "compatibility")
     graph.add_conditional_edges(
         "compatibility", after_compatibility,
-        ["compatibility", "implementer", "attack_selector", "analyzer", END],
+        ["compatibility", "implementer", "attack_selector", END],
     )
-    graph.add_edge("analyzer", END)
+    graph.add_conditional_edges(
+        "analyzer", after_analyzer, ["library", "implementer", END]
+    )
+    graph.add_edge("library", END)
     return graph.compile()
 
 
-# 6. Runs only when you execute this module directly
+def resume_state(technique_id: str, environment: str,
+                 report_refs: list[str]) -> dict:
+    """The state to continue from the analyzer: the saved plan, scripts
+    and chosen attack of the defense that ran in Caldera."""
+    technique_id = technique_id.strip().upper()
+    saved = load_saved_work(technique_id, environment)
+    if "scripts" not in saved:
+        raise ValueError(f"No saved plan and scripts of {technique_id} "
+                         f"for {environment}. Run the workflow first.")
+    state = {"technique_id": technique_id, "environment": environment,
+             "start_over": False, "report_refs": report_refs,
+             "review_attempts": 0, "retries": {}, "excluded": [], **saved}
+    attack_file = OUTPUT_DIR / technique_id / "attack.json"
+    try:   # a rewrite keeps the attack that was tested in Caldera
+        state["selection"] = AttackSelection.model_validate_json(
+            attack_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    return state
+
+
+# 6. The values that the user copies into Caldera
+# PREPARE runs twice: before the agents start, and again right before the
+# attack. A plain "useradd x && ..." would stop there the second time, so
+# these skip a user or a group that already exists.
+SAFE_TO_REPEAT = {
+    "useradd": 'useradd() { id -u "${@: -1}" >/dev/null 2>&1 '
+               '|| command useradd "$@"; }',
+    "groupadd": 'groupadd() { getent group "${@: -1}" >/dev/null '
+                '|| command groupadd "$@"; }',
+}
+
+
+def caldera_values(technique_id: str) -> str:
+    """Everything the manual run in Caldera needs, ready to copy, from
+    the saved files of the defense. Only reads, never writes."""
+    folder = OUTPUT_DIR / technique_id.strip().upper()
+    try:
+        plan, attack, binding = (
+            json.loads((folder / name).read_text(encoding="utf-8"))
+            for name in ("plan.json", "attack.json", "binding.json"))
+        defense = (folder / "defense.sh").read_text(encoding="utf-8")
+    except FileNotFoundError as error:
+        raise ValueError(f"No values for Caldera yet: {error.filename} is "
+                         "missing. Run the workflow first.") from error
+
+    values = {name: shlex.quote(value)
+              for name, value in binding["defense_values"].items()}
+    if binding["capture"].strip():
+        # These exist only after the attack ran; CAPTURE prints them
+        for name in parameter_names({"defense": defense}):
+            values.setdefault(name, "FROM_CAPTURE")
+    prefix = "".join(f"{name}={value} " for name, value in values.items())
+
+    def as_root(code: str, then: str = "") -> str:
+        # On stdin, so that pgrep -f never finds the code itself
+        return (f"sudo bash <<'END_OF_CODE'{then}\n{code.strip()}\n"
+                "END_OF_CODE")
+
+    items = [
+        ("TECHNIQUE_NAME", plan["technique"]),
+        ("TACTIC", plan["tactic"]),
+        ("ORDER", attack["order"]),
+        ("ATTACK_NAME", attack["ability_name"]),
+        ("ATTACK_ID", attack["attack_id"]),
+        ("ATTACK_USER", binding["attack_user"]),
+    ]
+    items += [("FACT", f"{name} = {value}")
+              for name, value in binding["facts"].items()]
+    if binding["prepare"].strip():
+        repeat = [line for name, line in SAFE_TO_REPEAT.items()
+                  if name in binding["prepare"]]
+        items.append(("PREPARE",
+                      as_root("\n".join([*repeat, binding["prepare"]]))))
+    if attack["order"] == "attack_first":
+        if binding["capture"].strip():
+            items.append(("CAPTURE", as_root(binding["capture"])))
+        if binding["trace_check"].strip():
+            items.append(("TRACE_CHECK",
+                          as_root(binding["trace_check"], "; echo $?")))
+    items += [("DEFENSE_COMMAND", f"{prefix}bash defense.sh"),
+              ("CHECK_COMMAND", f"{prefix}bash success_check.sh")]
+    if (folder / "rollback.sh").exists():
+        items.append(("ROLLBACK_COMMAND", f"{prefix}bash rollback.sh"))
+    items.append(("EXPECTED", attack["expected_result"]))
+    return "\n\n".join(["=== Values for Caldera ==="]
+                       + [f"{name}:\n{value}" for name, value in items])
+
+
+# 7. Runs only when you execute this module directly
 if __name__ == "__main__":
+    flags = ("--new", "--analyze", "--score-only", "--env", "--values")
     start_over = "--new" in sys.argv
-    analyze_only = "--analyze" in sys.argv
-    arguments = [word for word in sys.argv[1:]
-                 if word not in ("--new", "--analyze")]
-    # After --analyze: Caldera operation names / ids or report files
-    report_refs = arguments[1:] if analyze_only else []
+    analyze = "--analyze" in sys.argv
+    score_only = "--score-only" in sys.argv
+    # --env <environment>: the machine under attack, for --analyze
+    environment = DEFAULT_ENVIRONMENT
+    words = sys.argv[1:]
+    if "--env" in words and words.index("--env") + 1 < len(words):
+        environment = words.pop(words.index("--env") + 1)
+    arguments = [word for word in words if word not in flags]
     if arguments:
         chosen_id = arguments[0]
     else:
         chosen_id = input("D3FEND technique ID (for example D3-DF): ")
 
-    # Only score the Caldera reports. No model is called
-    if analyze_only:
+    # Only print the values of a saved defense. Nothing runs
+    if "--values" in sys.argv:
         try:
-            analysis = run_analysis(chosen_id, report_refs)
+            print(caldera_values(chosen_id))
+        except ValueError as error:
+            sys.exit(str(error))
+        sys.exit(0)
+
+    # Only score the Caldera reports. No model is called
+    if score_only:
+        try:
+            analysis = run_analysis(chosen_id, arguments[1:])
         except ValueError as error:
             sys.exit(str(error))
         sys.exit(0 if analysis else missing_reports_message(chosen_id))
-    # Optional second argument: the machine under attack
-    environment = arguments[1] if len(arguments) > 1 else DEFAULT_ENVIRONMENT
+
+    if analyze:
+        # After the Caldera run: the operation names / report files
+        start = "analyzer"
+        try:
+            first_state = resume_state(chosen_id, environment, arguments[1:])
+        except ValueError as error:
+            sys.exit(str(error))
+    else:
+        # Optional second argument: the machine under attack
+        if len(arguments) > 1:
+            environment = arguments[1]
+        start = "planner"
+        first_state = {"technique_id": chosen_id,
+                       "environment": environment,
+                       "start_over": start_over}
 
     try:
-        result = build_workflow().invoke(
-            {
-                "technique_id": chosen_id,
-                "environment": environment,
-                "start_over": start_over,
-            },
+        result = build_workflow(start).invoke(
+            first_state,
             # Each way back is a few steps, so allow enough of them
             {"recursion_limit": 150},
         )
@@ -372,19 +541,31 @@ if __name__ == "__main__":
             sys.exit("The daily model quota is used up. Try again tomorrow.")
         raise
 
+    status = result.get("status")
+    analysis = result.get("analysis")
     if not result["plan"].feasible:
         print(f"Not feasible: {result['plan'].feasibility_reason}")
-    elif result.get("status") == "rejected_by_review":
+    elif status == "rejected_by_review":
         review = result["best_review"]
         print(f"Stopped: the scripts did not pass the review "
               f"(best score {review.score}). No attack was run.")
-    elif result.get("status") == "analyzed":
-        analysis = result["analysis"]
-        print(f"Done: {analysis['route']}, score {analysis['score']} "
-              f"in the Caldera test. Next: {analysis['next_step']}")
-    elif result.get("status") == "waiting_for_caldera":
-        print("The defense is ready. Run it in Caldera, then analyze "
-              "the reports with --analyze.")
+    elif status == "in_library":
+        print(f"Done: score {analysis.score} in the Caldera test. The "
+              "defense was added to the library.")
+    elif status == "rerun_caldera":
+        print(f"The Caldera test is not valid: {analysis.route_reason}\n"
+              f"Fix it, run it again, then --analyze.")
+    elif status == "failed_in_caldera":
+        print(f"Stopped: the defense failed {MAX_CALDERA_ATTEMPTS} Caldera "
+              f"tests in a row (last score {analysis.score}).")
+    elif status == "waiting_for_caldera":
+        if analysis is not None:
+            print(f"The defense was rewritten after a score of "
+                  f"{analysis.score} in Caldera.")
+        print("The defense is ready. Run it in Caldera, then:\n"
+              f"  python -m workflows.defense_workflow {chosen_id} "
+              "--analyze\n")
+        print(caldera_values(chosen_id))
     else:
         report = result["report"]
         print(f"Incompatible after {result['retries']}: "
