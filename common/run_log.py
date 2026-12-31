@@ -1,5 +1,8 @@
 """Runs an agent and logs the call: input, output, times and tokens.
 
+The conversation is saved in the standard chat format: a list of messages,
+each with a "role" (system / user / assistant / tool) and its "content".
+
 See the statistics of all the runs with:  python -m common.run_log
 """
 import csv
@@ -8,7 +11,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from langchain_core.messages import messages_to_dict
+from langchain_core.messages import convert_to_openai_messages
 
 # Logs are saved in <project>/experiments/runs/<technique ID>/
 RUNS_DIR = Path(__file__).resolve().parents[1] / "experiments" / "runs"
@@ -42,7 +45,10 @@ def run_logged(agent, agent_name, technique_id, system_prompt, content):
         answer = result["structured_response"]
         record["status"] = "success"
         record["output"] = answer.model_dump()
-        record["messages"] = messages_to_dict(result["messages"])
+        record["messages"] = [
+            {"role": "system", "content": system_prompt},
+            *convert_to_openai_messages(result["messages"]),
+        ]
         add_usage(record, result["messages"])
         return answer
     except Exception as error:
